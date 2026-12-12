@@ -1,0 +1,440 @@
+// Copyright 2023-2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
+
+import android.databinding.tool.ext.capitalizeUS
+import de.undercouch.gradle.tasks.download.Download
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("de.undercouch.download") version "5.5.0"
+    id("kotlin-parcelize")
+    kotlin("plugin.serialization") version "2.0.20"
+    id("androidx.navigation.safeargs.kotlin")
+    id("org.jlleitschuh.gradle.ktlint")
+}
+
+/**
+ * Use the number of seconds/10 since Jan 1 2016 as the versionCode.
+ * This lets us upload a new build at most every 10 seconds for the
+ * next 680 years.
+ */
+val autoVersion = (((System.currentTimeMillis() / 1000) - 1451606400) / 10).toInt()
+val abiFilter = listOf("arm64-v8a")
+
+val downloadedJniLibsPath = "${layout.buildDirectory.get().asFile.path}/downloadedJniLibs"
+
+// Filled by gpu_driver.gradle.kts
+val gpuDriverPath = "${layout.buildDirectory.get().asFile.path}/generated/gpuDriver"
+
+// Filled by shader_runtime.gradle.kts
+val shaderRuntimePath = "${layout.buildDirectory.get().asFile.path}/generated/shaderRuntime"
+
+// Filled by the task buildNceRunner below
+val nceRunnerPath = "${layout.buildDirectory.get().asFile.path}/generated/nceRunner"
+
+android {
+    namespace = "org.citra.citra_emu"
+
+    compileSdkVersion = "android-37.0"
+    ndkVersion = "27.3.13750724"
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    androidResources {
+        generateLocaleConfig = true
+    }
+
+    packaging {
+        // This is necessary for libadrenotools custom driver loading
+        jniLibs.useLegacyPackaging = true
+        // A GPU driver that is put in stays as it was built: profilers name its functions
+        jniLibs.keepDebugSymbols += "**/libvulkan*.so"
+        // The runner of native code execution is a 32-bit program, not a library of this ABI
+        jniLibs.keepDebugSymbols += "**/libnce_runner.so"
+    }
+
+    buildFeatures {
+        viewBinding = true
+        buildConfig = true
+    }
+
+    lint {
+        // This is important as it will run lint but not abort on error
+        // Lint has some overly obnoxious "errors" that should really be warnings
+        abortOnError = false
+    }
+
+    defaultConfig {
+        // The application ID refers to Lime3DS to allow for
+        // the Play Store listing, which was originally set up for Lime3DS, to still be used.
+        applicationId = "org.azahar_emu.azahar"
+        minSdk = 29
+        targetSdk = 37
+        versionCode = maxOf(34546576, autoVersion)
+        versionName = "b36570a5a-plus-compat2-settings"
+
+        ndk {
+            //noinspection ChromeOsAbiSupport
+            abiFilters += abiFilter
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments(
+                    "-DENABLE_QT=0", // Don't use QT
+                    "-DENABLE_SDL2=0", // Don't use SDL
+                    "-DANDROID_ARM_NEON=true", // cryptopp requires Neon to work
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON", // Support Android 15 16KiB page
+                    // sizes
+                    "-DENABLE_GDBSTUB=OFF", // Disable GDB stub
+                    // Vulkan only: the GPU decoder thread and what is built on it need it,
+                    // and a second renderer is a second path through all of that
+                    "-DENABLE_OPENGL=OFF"
+                )
+            }
+        }
+
+        buildConfigField("String", "GIT_VERSION", "\"${getGitVersion()}\"")
+        // ^ Has no suffix, unlike VERSION_NAME
+        buildConfigField("String", "GIT_HASH", "\"${getGitHash()}\"")
+        buildConfigField("String", "BRANCH", "\"${getBranch()}\"")
+    }
+
+    val keystoreFile = System.getenv("ANDROID_KEYSTORE_FILE")
+    if (keystoreFile != null) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(keystoreFile)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASS")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEYSTORE_PASS")
+            }
+        }
+    }
+
+    // Define build types, which are orthogonal to product flavors.
+    buildTypes {
+        // Signed by release key, allowing for upload to Play Store.
+        release {
+            signingConfig = if (keystoreFile != null) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android.txt"),
+                "proguard-rules.pro"
+            )
+        }
+
+        // builds a release build that doesn't need signing
+        // Attaches 'debug' suffix to version and package name, allowing installation alongside the release build.
+        register("relWithDebInfo") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            signingConfig = signingConfigs.getByName("debug")
+            isShrinkResources = true
+            // TODO: ^- Does this actually do anything when isDebuggable is enabled? -OS
+            isDebuggable = true
+            isJniDebuggable = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android.txt"),
+                "proguard-rules.pro"
+            )
+            isDefault = true
+        }
+
+        // Same as above, but with isDebuggable disabled.
+        // Primarily exists to allow development on hardened_malloc systems (e.g. GrapheneOS)
+        // without constantly tripping over years-old and seemingly harmless memory bugs.
+        // We should fix those bugs eventually, but for now this exists as a workaround to
+        // allow other work to be done on these devices.
+        register("relWithDebInfoLite") {
+            initWith(getByName("relWithDebInfo"))
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            installation {
+                enableBaselineProfile = false // Disabled by default when isDebuggable is true
+            }
+            lint {
+                checkReleaseBuilds = false // Ditto
+                // ^- The name of this property is misleading, this doesn't actually disable linting for the `release` build.
+            }
+        }
+
+        // Release-equivalent build for performance profiling (simpleperf, Perfetto, AGI).
+        // Same optimization flags and R8 setup as release, but profileable from the shell and
+        // built with frame pointers and trace markers (-DENABLE_PROFILING=ON).
+        // Attaches 'profile' suffix to the version. The package name is the release build's: the
+        // two are the same app and install over each other, with its data kept, when both are
+        // signed with the same key. See tools/android-profiling/README.md.
+        // -Pchecked makes it the checked build: the same app again, with the checks of
+        // src/common/checked.h compiled in (-DENABLE_CHECKS=ON), named "-checked".
+        register("profile") {
+            initWith(getByName("release"))
+            versionNameSuffix = if (project.hasProperty("checked")) "-checked" else "-profile"
+            signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false
+            isJniDebuggable = false
+            isProfileable = true
+            matchingFallbacks += listOf("release")
+            externalNativeBuild {
+                cmake {
+                    // -PleanProfile builds this same app (package name, signature, so it
+                    // installs over the profiling build and keeps its data) without frame
+                    // pointers and trace markers: what the release build runs, for playing
+                    // and for telling what the instrumentation costs.
+                    arguments(
+                        if (project.hasProperty("leanProfile")) {
+                            "-DENABLE_PROFILING=OFF"
+                        } else {
+                            "-DENABLE_PROFILING=ON"
+                        },
+                        if (project.hasProperty("checked")) {
+                            "-DENABLE_CHECKS=ON"
+                        } else {
+                            "-DENABLE_CHECKS=OFF"
+                        }
+                    )
+                }
+            }
+        }
+
+        // Signed by debug key disallowing distribution on Play Store.
+        // Attaches 'debug' suffix to version and package name, allowing installation alongside the release build.
+        debug {
+            // TODO If this is ever modified, change application_id in debug/strings.xml
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            isDebuggable = true
+            isJniDebuggable = true
+        }
+    }
+
+    flavorDimensions.add("version")
+
+    productFlavors {
+        register("vanilla") {
+            isDefault = true
+            dimension = "version"
+            versionNameSuffix = "-vanilla"
+            // This is a personal fork: a package name of its own, so that it installs alongside
+            // Azahar (org.azahar_emu.azahar). Its name is in src/vanilla/res.
+            applicationId = "io.github.rfandango.azahar"
+        }
+        register("googlePlay") {
+            dimension = "version"
+            versionNameSuffix = "-googleplay"
+            applicationId = "io.github.lime3ds.android"
+        }
+    }
+
+    if (!project.hasProperty("prebuiltCore")) externalNativeBuild {
+        cmake {
+            version = "3.25.0+"
+            path = file("../../../CMakeLists.txt")
+        }
+    }
+
+    sourceSets {
+        named("main") {
+            // Set up path for downloaded native libraries
+            if (project.hasProperty("prebuiltCore")) {
+                jniLibs.srcDir(project.property("prebuiltCore").toString())
+            } else {
+                jniLibs.srcDir(downloadedJniLibsPath)
+            }
+            // And for the GPU driver that is put in, if there is one
+            jniLibs.srcDir("$gpuDriverPath/jniLibs")
+            assets.srcDir("$gpuDriverPath/assets")
+            // And for librashader, which runs RetroArch shader presets, if it is put in
+            jniLibs.srcDir("$shaderRuntimePath/jniLibs")
+            // And for the runner of native code execution
+            jniLibs.srcDir("$nceRunnerPath/jniLibs")
+        }
+    }
+}
+
+// The runner of native code execution (src/core/arm/nce/runner): a 32-bit ARM program, with no
+// library, that the app starts on devices whose processor runs 32-bit code to run the game's code
+// there (Core::ARM_Native). Built with the NDK's clang and put with the arm64 libraries, which
+// is where an app may start a program from; installed devices extract it (legacy packaging).
+val buildNceRunner = tasks.register("buildNceRunner") {
+    val sources = file("../../core/arm/nce")
+    val output = file("$nceRunnerPath/jniLibs/arm64-v8a/libnce_runner.so")
+    inputs.dir(sources)
+    outputs.file(output)
+    doLast {
+        val os = System.getProperty("os.name").lowercase()
+        val host = when {
+            os.contains("windows") -> "windows-x86_64"
+            os.contains("mac") -> "darwin-x86_64"
+            else -> "linux-x86_64"
+        }
+        val bin = android.ndkDirectory.resolve("toolchains/llvm/prebuilt/$host/bin")
+        val clang = bin.resolve(if (os.contains("windows")) "clang.exe" else "clang").path
+        fun run(vararg args: String): String {
+            val process = ProcessBuilder(*args).redirectErrorStream(true).start()
+            val text = process.inputStream.bufferedReader().readText()
+            if (process.waitFor() != 0) {
+                throw GradleException("NCE runner: ${args.joinToString(" ")}\n$text")
+            }
+            return text.trim()
+        }
+        val target = "--target=armv8a-linux-androideabi29"
+        val builtins = run(clang, target, "-rtlib=compiler-rt", "-print-libgcc-file-name")
+        output.parentFile.mkdirs()
+        run(
+            clang, target, "-marm", "-mfloat-abi=soft", "-O2", "-ffreestanding", "-fno-builtin",
+            "-fno-stack-protector", "-fno-pic", "-fomit-frame-pointer",
+            "-I", sources.path, "-nostdlib", "-static",
+            "-Wl,--image-base=0x70000000", "-Wl,-z,max-page-size=16384", "-Wl,--build-id=none",
+            "-Wl,-e,_start", "-o", output.path,
+            sources.resolve("runner/runner.c").path, sources.resolve("runner/runner_asm.S").path,
+            builtins
+        )
+        logger.lifecycle("NCE runner: ${output.length()} bytes")
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(buildNceRunner)
+}
+
+dependencies {
+    implementation("androidx.activity:activity-ktx:1.9.2")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.core:core-splashscreen:1.0.1")
+    implementation("androidx.documentfile:documentfile:1.0.1")
+    implementation("androidx.fragment:fragment-ktx:1.8.3")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.5")
+    implementation("androidx.navigation:navigation-fragment-ktx:2.8.0")
+    implementation("androidx.navigation:navigation-ui-ktx:2.8.0")
+    implementation("androidx.preference:preference-ktx:1.2.1")
+    implementation("androidx.recyclerview:recyclerview:1.3.2")
+    implementation("androidx.slidingpanelayout:slidingpanelayout:1.2.0")
+    implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
+    implementation("androidx.work:work-runtime:2.9.1")
+    implementation("com.google.android.material:material:1.9.0")
+    implementation("info.debatty:java-string-similarity:2.0.0")
+    implementation("io.coil-kt:coil:2.7.0")
+    implementation("org.ini4j:ini4j:0.5.4")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.2")
+}
+
+// Download Vulkan Validation Layers from the KhronosGroup GitHub.
+val downloadVulkanValidationLayers = tasks.register<Download>("downloadVulkanValidationLayers") {
+    src(
+        "https://github.com/KhronosGroup/Vulkan-ValidationLayers/releases/download/vulkan-sdk-1.4.313.0/android-binaries-1.4.313.0.zip"
+    )
+    dest(file("${layout.buildDirectory.get().asFile.path}/tmp/Vulkan-ValidationLayers.zip"))
+    onlyIfModified(true)
+}
+
+// Extract Vulkan Validation Layers into the downloaded native libraries directory.
+val unzipVulkanValidationLayers = tasks.register<Copy>("unzipVulkanValidationLayers") {
+    dependsOn(downloadVulkanValidationLayers)
+    from(zipTree(downloadVulkanValidationLayers.get().dest)) {
+        // Exclude the top level directory in the zip as it violates the expected jniLibs directory structure.
+        eachFile {
+            relativePath = RelativePath(true, *relativePath.segments.drop(1).toTypedArray())
+        }
+        includeEmptyDirs = false
+    }
+    into(downloadedJniLibsPath)
+}
+
+tasks.named("preBuild") {
+    if (!project.hasProperty("prebuiltCore")) dependsOn(unzipVulkanValidationLayers)
+}
+
+apply(from = "gpu_driver.gradle.kts")
+apply(from = "shader_runtime.gradle.kts")
+
+ktlint {
+    version = "1.8.0"
+}
+
+fun getGitVersion(): String {
+    var versionName = "0.0"
+
+    try {
+        versionName = ProcessBuilder("git", "describe", "--always", "--long")
+            .directory(project.rootDir)
+            .redirectOutput(ProcessBuilder.Redirect.PIPE)
+            .redirectError(ProcessBuilder.Redirect.PIPE)
+            .start().inputStream.bufferedReader().use { it.readText() }
+            .trim()
+            .replace(Regex("(-0)?-[^-]+$"), "")
+    } catch (e: Exception) {
+        logger.error("Cannot find git, defaulting to dummy version number")
+    }
+
+    if (System.getenv("GITHUB_ACTIONS") != null) {
+        val gitTag = System.getenv("GIT_TAG_NAME")
+        versionName = gitTag ?: versionName
+    }
+
+    return versionName
+}
+
+fun getGitHash(): String =
+    runGitCommand(ProcessBuilder("git", "rev-parse", "--short", "HEAD")) ?: "dummy-hash"
+
+fun getBranch(): String =
+    runGitCommand(ProcessBuilder("git", "rev-parse", "--abbrev-ref", "HEAD")) ?: "dummy-branch"
+
+fun runGitCommand(command: ProcessBuilder): String? {
+    try {
+        command.directory(project.rootDir)
+        val process = command.start()
+        val inputStream = process.inputStream
+        val errorStream = process.errorStream
+        process.waitFor()
+
+        return if (process.exitValue() == 0) {
+            inputStream.bufferedReader()
+                .use { it.readText().trim() } // return the value of gitHash
+        } else {
+            val errorMessage = errorStream.bufferedReader().use { it.readText().trim() }
+            logger.error("Error running git command: $errorMessage")
+            return null
+        }
+    } catch (e: Exception) {
+        logger.error("$e: Cannot find git")
+        return null
+    }
+}
+
+android.applicationVariants.configureEach {
+    val variant = this
+    val capitalizedName = variant.name.capitalizeUS()
+
+    val copyTask = tasks.register("copyBundle$capitalizedName") {
+        doLast {
+            project.copy {
+                from(variant.outputs.first().outputFile.parentFile)
+                include("*.apk")
+                into(layout.buildDirectory.dir("bundle"))
+            }
+            project.copy {
+                from(layout.buildDirectory.dir("outputs/bundle/${variant.name}"))
+                include("*.aab")
+                into(layout.buildDirectory.dir("bundle"))
+            }
+        }
+    }
+    tasks.named("bundle$capitalizedName").configure { finalizedBy(copyTask) }
+}
